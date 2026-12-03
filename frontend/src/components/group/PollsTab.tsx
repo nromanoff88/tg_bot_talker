@@ -236,7 +236,7 @@ export function PollsTab({ groupId }: Props) {
                         </span>
                       )}
                       <span className="text-[10px] px-2 py-0.5 rounded-full bg-slate-950 border border-slate-800 text-slate-300">
-                        {poll.is_from_bot ? 'Создал: Бот' : `Создал: ${poll.creator_name || 'Участник'}`}
+                        {poll.created_by_bot ? 'Создал: Бот' : `Создал: ${poll.creator_name || 'Участник'}`}
                       </span>
                     </div>
 
@@ -381,7 +381,7 @@ export function PollsTab({ groupId }: Props) {
                       </>
                     ) : (
                       <>
-                        {!poll.is_closed && poll.is_from_bot && poll.telegram_message_id && (
+                        {!poll.is_closed && poll.created_by_bot && poll.telegram_message_id && (
                           <button
                             onClick={() => handleStopPoll(poll)}
                             className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 cursor-pointer"

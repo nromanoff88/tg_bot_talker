@@ -552,19 +552,19 @@ async def stop_group_poll(
         raise HTTPException(status_code=404, detail="Опрос не найден")
     if poll.is_closed:
         return {"queued": False, "already_closed": True, "poll": serialize_group_poll(poll)}
-    if not poll.is_from_bot or not poll.telegram_message_id:
+    if not poll.created_by_bot or not poll.telegram_message_id:
         raise HTTPException(
             status_code=400,
             detail="В Telegram бот может остановить только собственный опрос. Для чужих опросов обновите статус и итоги вручную.",
         )
 
     await publish_bot_command(
-        group_id,
         {
-            "action": "stop_poll",
+            "command": "stop_poll",
+            "group_id": group_id,
             "telegram_message_id": poll.telegram_message_id,
             "poll_id": str(poll.id),
-        },
+        }
     )
     return {"queued": True, "poll": serialize_group_poll(poll)}
 
@@ -588,7 +588,6 @@ async def update_group_poll(
     now_utc = datetime.now(timezone.utc)
     if payload.is_closed is not None:
         poll.is_closed = payload.is_closed
-        poll.closed_at = now_utc if payload.is_closed else None
 
     if payload.options is not None:
         updated_options: list[dict] = [dict(o) for o in (poll.options or [])]

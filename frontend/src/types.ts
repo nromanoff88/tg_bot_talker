@@ -265,13 +265,12 @@ export interface GroupPoll {
   total_voter_count: number;
   open_period: number | null;
   close_date: string | null;
-  is_from_bot: boolean;
+  created_by_bot: boolean;
   creator_name: string | null;
   options: GroupPollOption[];
   memory_synced_at: string | null;
   created_at: string;
   updated_at: string;
-  closed_at: string | null;
 }
 
 export interface PromptVariableDoc {
