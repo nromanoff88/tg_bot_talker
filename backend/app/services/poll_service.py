@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 def serialize_group_poll(poll: GroupPoll) -> dict[str, Any]:
     """Сериализует GroupPoll вместе с именами проголосовавших для API и промптов."""
     voters_by_option: dict[int, list[str]] = {}
-    for vote in sorted(poll.votes or [], key=lambda v: v.updated_at or datetime.min.replace(tzinfo=timezone.utc)):
+    for vote in sorted(poll.__dict__.get("votes") or [], key=lambda v: v.updated_at or datetime.min.replace(tzinfo=timezone.utc)):
         label = (vote.voter_name or "").strip() or (f"@{vote.voter_username}" if vote.voter_username else f"user:{vote.telegram_user_id}")
         for opt_idx in vote.option_ids or []:
             voters_by_option.setdefault(int(opt_idx), []).append(label)
@@ -162,10 +162,10 @@ async def upsert_poll_from_telegram(
             total_voter_count=int(tg_poll.total_voter_count or 0),
             created_at=now_utc,
             updated_at=now_utc,
+            votes=[],
         )
         session.add(poll)
         await session.flush()
-        poll.votes = []
     else:
         if telegram_message_id is not None and poll.telegram_message_id is None:
             poll.telegram_message_id = telegram_message_id
