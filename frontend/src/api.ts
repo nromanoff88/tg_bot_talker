@@ -8,6 +8,7 @@ import type {
   GroupDetail,
   GroupMember,
   GroupMemberDetail,
+  GroupPoll,
   GroupSettings,
   GroupSummary,
   ImportHistoryResult,
@@ -249,6 +250,35 @@ export const api = {
     request<PollPayload>(`/api/groups/${groupId}/actions/generate-poll`, {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  listPolls: (groupId: number, isClosed?: boolean, limit = 50) => {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (isClosed !== undefined) {
+      params.set('is_closed', String(isClosed));
+    }
+    return request<GroupPoll[]>(`/api/groups/${groupId}/polls?${params.toString()}`);
+  },
+  stopPoll: (groupId: number, pollId: string) =>
+    request<{ queued: boolean; already_closed?: boolean; poll: GroupPoll }>(
+      `/api/groups/${groupId}/polls/${pollId}/stop`,
+      { method: 'POST' }
+    ),
+  updatePoll: (
+    groupId: number,
+    pollId: string,
+    payload: {
+      is_closed?: boolean;
+      total_voter_count?: number;
+      options?: { index: number; voter_count: number; text?: string }[];
+    }
+  ) =>
+    request<GroupPoll>(`/api/groups/${groupId}/polls/${pollId}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deletePoll: (groupId: number, pollId: string) =>
+    request<{ deleted: boolean }>(`/api/groups/${groupId}/polls/${pollId}`, {
+      method: 'DELETE',
     }),
   forceAnalyzeMemory: (groupId: number) =>
     request<{ queued: boolean; message: string }>(`/api/groups/${groupId}/actions/analyze-memory`, {

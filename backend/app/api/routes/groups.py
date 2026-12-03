@@ -7,16 +7,19 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.auth import require_admin
 from app.database import get_db
-from app.models import Group, GroupMember, MemoryEpisode, Message
-from app.redis_client import get_arq_pool, publish_bot_command
+from app.models import Group, GroupMember, GroupPoll, MemoryEpisode, Message
+from app.redis_client import get_arq_pool, publish_bot_command, publish_group_event
 from app.schemas import (
     GeneratePollRequest,
     GroupContextSchema,
     GroupDetailOut,
     GroupPersonaConfigUpdate,
+    GroupPollManualUpdate,
+    GroupPollOut,
     GroupSettingsSchema,
     GroupSummaryOut,
     ImportHistoryResponse,
@@ -39,6 +42,7 @@ from app.services.memory_service import (
     resolve_effective_persona,
     search_relevant_episodes,
 )
+from app.services.poll_service import _sse_poll_payload, serialize_group_poll, sync_poll_mirror_message
 from app.services.proactive_service import generate_and_send_proactive_message, simulate_proactive_message
 
 router = APIRouter(prefix="/api/groups", tags=["groups"], dependencies=[Depends(require_admin)])
@@ -508,4 +512,125 @@ async def import_group_history(
         raise HTTPException(status_code=400, detail=f"Ошибка чтения файла экспорта: {exc}")
 
     return ImportHistoryResponse(**stats)
+
+
+# ==========================================
+# Group Polls
+# ==========================================
+@router.get("/{group_id}/polls", response_model=list[GroupPollOut])
+async def list_group_polls(
+    group_id: int,
+    is_closed: Optional[bool] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    session: AsyncSession = Depends(get_db),
+) -> list[GroupPollOut]:
+    stmt = (
+        select(GroupPoll)
+        .options(selectinload(GroupPoll.votes))
+        .where(GroupPoll.group_id == group_id)
+    )
+    if is_closed is not None:
+        stmt = stmt.where(GroupPoll.is_closed.is_(is_closed))
+    stmt = stmt.order_by(GroupPoll.created_at.desc()).limit(limit)
+    rows = (await session.execute(stmt)).scalars().all()
+    return [GroupPollOut(**serialize_group_poll(p)) for p in rows]
+
+
+@router.post("/{group_id}/polls/{poll_id}/stop")
+async def stop_group_poll(
+    group_id: int,
+    poll_id: uuid.UUID,
+    session: AsyncSession = Depends(get_db),
+) -> dict:
+    stmt = (
+        select(GroupPoll)
+        .options(selectinload(GroupPoll.votes))
+        .where(GroupPoll.id == poll_id, GroupPoll.group_id == group_id)
+    )
+    poll = (await session.execute(stmt)).scalar_one_or_none()
+    if not poll:
+        raise HTTPException(status_code=404, detail="Опрос не найден")
+    if poll.is_closed:
+        return {"queued": False, "already_closed": True, "poll": serialize_group_poll(poll)}
+    if not poll.is_from_bot or not poll.telegram_message_id:
+        raise HTTPException(
+            status_code=400,
+            detail="В Telegram бот может остановить только собственный опрос. Для чужих опросов обновите статус и итоги вручную.",
+        )
+
+    await publish_bot_command(
+        group_id,
+        {
+            "action": "stop_poll",
+            "telegram_message_id": poll.telegram_message_id,
+            "poll_id": str(poll.id),
+        },
+    )
+    return {"queued": True, "poll": serialize_group_poll(poll)}
+
+
+@router.put("/{group_id}/polls/{poll_id}", response_model=GroupPollOut)
+async def update_group_poll(
+    group_id: int,
+    poll_id: uuid.UUID,
+    payload: GroupPollManualUpdate,
+    session: AsyncSession = Depends(get_db),
+) -> GroupPollOut:
+    stmt = (
+        select(GroupPoll)
+        .options(selectinload(GroupPoll.votes))
+        .where(GroupPoll.id == poll_id, GroupPoll.group_id == group_id)
+    )
+    poll = (await session.execute(stmt)).scalar_one_or_none()
+    if not poll:
+        raise HTTPException(status_code=404, detail="Опрос не найден")
+
+    now_utc = datetime.now(timezone.utc)
+    if payload.is_closed is not None:
+        poll.is_closed = payload.is_closed
+        poll.closed_at = now_utc if payload.is_closed else None
+
+    if payload.options is not None:
+        updated_options: list[dict] = [dict(o) for o in (poll.options or [])]
+        for upd in payload.options:
+            if 0 <= upd.index < len(updated_options):
+                updated_options[upd.index]["voter_count"] = max(0, int(upd.voter_count))
+                if upd.text is not None and upd.text.strip():
+                    updated_options[upd.index]["text"] = upd.text.strip()[:100]
+        poll.options = updated_options
+        flag_modified(poll, "options")
+
+        if payload.total_voter_count is not None:
+            poll.total_voter_count = max(0, int(payload.total_voter_count))
+        elif poll.allows_multiple_answers:
+            poll.total_voter_count = max([int(o.get("voter_count") or 0) for o in updated_options] + [0])
+        else:
+            poll.total_voter_count = sum(int(o.get("voter_count") or 0) for o in updated_options)
+    elif payload.total_voter_count is not None:
+        poll.total_voter_count = max(0, int(payload.total_voter_count))
+
+    poll.updated_at = now_utc
+    await sync_poll_mirror_message(session, poll)
+    await session.commit()
+
+    await publish_group_event(group_id, "poll_updated", _sse_poll_payload(poll))
+    return GroupPollOut(**serialize_group_poll(poll))
+
+
+@router.delete("/{group_id}/polls/{poll_id}")
+async def delete_group_poll(
+    group_id: int,
+    poll_id: uuid.UUID,
+    session: AsyncSession = Depends(get_db),
+) -> dict:
+    poll = (
+        await session.execute(
+            select(GroupPoll).where(GroupPoll.id == poll_id, GroupPoll.group_id == group_id)
+        )
+    ).scalar_one_or_none()
+    if not poll:
+        raise HTTPException(status_code=404, detail="Опрос не найден")
+    await session.delete(poll)
+    await session.commit()
+    return {"deleted": True}
 

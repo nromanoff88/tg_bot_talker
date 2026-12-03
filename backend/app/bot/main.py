@@ -20,6 +20,11 @@ from app.models import DecisionLog, Message, SystemConfig
 from app.redis_client import BOT_COMMANDS_CHANNEL, get_redis, publish_group_event
 from app.services.decision_service import evaluate_group_batch_and_decide, sanitize_poll_params
 from app.services.memory_service import ensure_group_initialized, resolve_effective_persona
+from app.services.poll_service import (
+    _sse_poll_payload,
+    apply_telegram_poll_update,
+    upsert_poll_from_telegram,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -159,12 +164,13 @@ async def send_and_record_bot_poll(
         group = await ensure_group_initialized(session, group_id)
         persona = await resolve_effective_persona(session, group)
         sys_cfg = await session.get(SystemConfig, 1)
+        sender_name = persona.get("display_name") or (sys_cfg.bot_display_name if sys_cfg else "Бот") or "Бот"
 
         db_msg = Message(
             group_id=group_id,
             telegram_message_id=sent.message_id,
             member_id=None,
-            sender_name=persona.get("display_name") or (sys_cfg.bot_display_name if sys_cfg else "Бот") or "Бот",
+            sender_name=sender_name,
             sender_username=sys_cfg.bot_username if sys_cfg else None,
             is_from_bot=True,
             reply_to_tg_msg_id=effective_reply_id,
@@ -175,6 +181,20 @@ async def send_and_record_bot_poll(
             created_at=now_utc,
         )
         session.add(db_msg)
+
+        saved_poll = None
+        if sent.poll is not None:
+            saved_poll = await upsert_poll_from_telegram(
+                session=session,
+                group_id=group_id,
+                tg_poll=sent.poll,
+                telegram_message_id=sent.message_id,
+                created_by_bot=True,
+                creator_member_id=None,
+                creator_name=sender_name,
+                commit=False,
+            )
+
         group.last_bot_message_at = now_utc
         group.last_message_at = now_utc
         group.unanalyzed_msg_count = (group.unanalyzed_msg_count or 0) + 1
@@ -195,6 +215,8 @@ async def send_and_record_bot_poll(
                 "created_at": db_msg.created_at.isoformat(),
             },
         )
+        if saved_poll is not None:
+            await publish_group_event(group_id, "poll_updated", _sse_poll_payload(saved_poll))
         return db_msg
 
 
@@ -374,6 +396,15 @@ async def redis_commands_listener_loop(bot: Bot) -> None:
                                     "created_at": log_entry.created_at.isoformat(),
                                 },
                             )
+                elif cmd == "stop_poll":
+                    gid = int(data["group_id"])
+                    msg_id = int(data["telegram_message_id"])
+                    try:
+                        stopped_poll = await bot.stop_poll(chat_id=gid, message_id=msg_id)
+                        async with AsyncSessionLocal() as session:
+                            await apply_telegram_poll_update(session, stopped_poll)
+                    except Exception as exc:
+                        logger.warning("Failed to stop poll in group %s msg %s: %s", gid, msg_id, exc)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -436,7 +467,7 @@ async def main() -> None:
         await bot.delete_webhook(drop_pending_updates=False)
         await dp.start_polling(
             bot,
-            allowed_updates=["message", "edited_message", "message_reaction", "my_chat_member"],
+            allowed_updates=["message", "edited_message", "message_reaction", "my_chat_member", "poll", "poll_answer"],
         )
     finally:
         for t in bg_tasks:

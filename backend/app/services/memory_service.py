@@ -1,6 +1,6 @@
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
@@ -22,6 +22,7 @@ from app.models import (
 from app.redis_client import get_redis, publish_group_event
 from app.services.external_context_service import get_external_context_blocks
 from app.services.llm_service import complete_json, create_embedding
+from app.services.poll_service import get_group_polls_prompt_data
 from app.services.prompt_service import render_prompt
 
 logger = logging.getLogger(__name__)
@@ -279,6 +280,87 @@ async def search_relevant_episodes(
     return [(ep, 0.5) for ep in eps]
 
 
+def _parse_iso_date(val: Any) -> Optional[date]:
+    if not isinstance(val, str):
+        return None
+    s = val.strip()[:10]
+    if not s:
+        return None
+    try:
+        return date.fromisoformat(s)
+    except ValueError:
+        return None
+
+
+def _format_reminder_countdown(delta_days: int) -> str:
+    if delta_days == 0:
+        return "СЕГОДНЯ"
+    if delta_days == 1:
+        return "ЗАВТРА"
+    if delta_days > 1:
+        return f"через {delta_days} дн."
+    return f"прошло {-delta_days} дн. назад"
+
+
+def build_group_reminders_prompt_data(
+    ctx: Optional[GroupContext],
+    tz_name: Optional[str] = None,
+    now_utc: Optional[datetime] = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """Собирает активные важные напоминания группы с отсчётом дней для промптов."""
+    if not ctx or not ctx.inside_jokes_and_rules:
+        return [], ""
+
+    now_local = _to_group_local(now_utc or datetime.now(timezone.utc), tz_name)
+    today_local = now_local.date() if now_local else datetime.now(timezone.utc).date()
+
+    parsed_rows: list[tuple[date, dict[str, Any], Optional[int], str]] = []
+    for item in ctx.inside_jokes_and_rules:
+        if not isinstance(item, dict) or item.get("kind") != "reminder":
+            continue
+        txt = str(item.get("text") or "").strip()
+        if not txt:
+            continue
+        ev_date = _parse_iso_date(item.get("event_date"))
+        is_locked = bool(item.get("is_locked", False))
+        if ev_date is not None:
+            delta_days = (ev_date - today_local).days
+            if delta_days < 0 and not is_locked:
+                continue
+            sort_date = ev_date
+            ev_date_str = ev_date.isoformat()
+        else:
+            delta_days = None
+            sort_date = date.max
+            ev_date_str = ""
+        parsed_rows.append((sort_date, item, delta_days, ev_date_str))
+
+    parsed_rows.sort(key=lambda row: (row[0], str(row[1].get("text") or "").lower()))
+
+    reminders_list: list[dict[str, Any]] = []
+    reminders_lines: list[str] = []
+    for _, item, delta_days, ev_date_str in parsed_rows[:20]:
+        txt = str(item.get("text") or "").strip()
+        countdown = _format_reminder_countdown(delta_days) if delta_days is not None else "дата не указана"
+        if ev_date_str:
+            reminders_lines.append(f"- [{ev_date_str} — {countdown}] {txt}")
+        else:
+            reminders_lines.append(f"- [Важное напоминание] {txt}")
+        reminders_list.append(
+            {
+                "id": item.get("id", ""),
+                "kind": "reminder",
+                "text": txt,
+                "event_date": ev_date_str or None,
+                "days_until": delta_days,
+                "countdown": countdown,
+                "is_locked": bool(item.get("is_locked", False)),
+            }
+        )
+
+    return reminders_list, "\n".join(reminders_lines)
+
+
 async def collect_persona_prompt_vars(
     session: AsyncSession,
     group: Group,
@@ -302,7 +384,8 @@ async def collect_persona_prompt_vars(
     jokes_lines: list[str] = []
     jokes_list: list[dict[str, Any]] = []
     if ctx and ctx.inside_jokes_and_rules:
-        for item in ctx.inside_jokes_and_rules[:15]:
+        non_reminders = [i for i in ctx.inside_jokes_and_rules if isinstance(i, dict) and i.get("kind") != "reminder"]
+        for item in non_reminders[:15]:
             kind = item.get("kind", "meme")
             kind_label = {"meme": "Локальный мем", "rule": "Правило чата", "norm": "Традиция"}.get(kind, "Деталь")
             txt = item.get("text", "")
@@ -408,8 +491,15 @@ async def collect_persona_prompt_vars(
     }
 
     weather_block, news_block = await get_external_context_blocks(session)
+    reminders_list, reminders_block = build_group_reminders_prompt_data(ctx, tz_name)
+    polls_list, polls_block = await get_group_polls_prompt_data(session, group.id, tz_name, limit=5)
+
     prompt_vars["weather_block"] = weather_block
     prompt_vars["news_block"] = news_block
+    prompt_vars["reminders"] = reminders_list
+    prompt_vars["reminders_block"] = reminders_block
+    prompt_vars["polls"] = polls_list
+    prompt_vars["polls_block"] = polls_block
 
     meta = {
         "persona_name": persona["display_name"],
@@ -420,6 +510,10 @@ async def collect_persona_prompt_vars(
         "episodes_used": used_episodes_meta,
         "has_weather": bool(weather_block),
         "has_news": bool(news_block),
+        "has_reminders": bool(reminders_block),
+        "reminders_count": len(reminders_list),
+        "has_polls": bool(polls_block),
+        "polls_count": len(polls_list),
     }
     return prompt_vars, meta
 
@@ -443,10 +537,16 @@ async def build_persona_generation_context(
     system_prompt = await render_prompt(session, "persona_system_prompt", prompt_vars)
     w_block = prompt_vars.get("weather_block") or ""
     n_block = prompt_vars.get("news_block") or ""
+    r_block = prompt_vars.get("reminders_block") or ""
+    p_block = prompt_vars.get("polls_block") or ""
     if w_block and w_block not in system_prompt:
         system_prompt += f"\n\nПОГОДА И ПРОГНОЗ (ИСПОЛЬЗУЙ ТОЛЬКО К МЕСТУ):\n{w_block}"
     if n_block and n_block not in system_prompt:
         system_prompt += f"\n\nАКТУАЛЬНЫЕ НОВОСТИ ИЗ ТГ-КАНАЛОВ (ИСПОЛЬЗУЙ ТОЛЬКО К МЕСТУ):\n{n_block}"
+    if r_block and r_block not in system_prompt:
+        system_prompt += f"\n\nВАЖНЫЕ НАПОМИНАНИЯ ГРУППЫ (БУДУЩИЕ СОБЫТИЯ И ДЕДЛАЙНЫ):\n{r_block}"
+    if p_block and p_block not in system_prompt:
+        system_prompt += f"\n\nПОСЛЕДНИЕ ОПРОСЫ В ГРУППЕ И ИХ РЕЗУЛЬТАТЫ:\n{p_block}"
     return system_prompt, meta
 
 
@@ -523,6 +623,8 @@ async def analyze_group_memory_batch(
             )
 
         tz_name = group.settings.timezone if group.settings else "Europe/Moscow"
+        now_local_dt = _to_group_local(datetime.now(timezone.utc), tz_name)
+        today_local = now_local_dt.date() if now_local_dt else datetime.now(timezone.utc).date()
         transcript_lines = []
         for m in batch_msgs:
             role_tag = "[БОТ]" if m.is_from_bot else f"[member_id={m.member_id}]"
@@ -534,10 +636,21 @@ async def analyze_group_memory_batch(
                 f"#{m.telegram_message_id} [{ts}] {m.sender_name} {role_tag}{reply_part}: {m.text_content}{react_part}"
             )
 
+        existing_context_labels = [
+            (
+                f"[{i.get('event_date')}] {i.get('text')}"
+                if i.get("kind") == "reminder" and i.get("event_date")
+                else i.get("text")
+            )
+            for i in (ctx.inside_jokes_and_rules or [])
+            if isinstance(i, dict)
+        ]
+
         user_prompt = (
             f"ГРУППА: {group.title}\n"
+            f"ТЕКУЩАЯ ДАТА ГРУППЫ: {today_local.isoformat()}\n"
             f"ТЕКУЩЕЕ САММАРИ ГРУППЫ {'[LOCKED BY ADMIN]' if ctx.summary_locked else ''}: {ctx.summary}\n"
-            f"ИЗВЕСТНЫЕ МЕМЫ И ПРАВИЛА: {[i.get('text') for i in (ctx.inside_jokes_and_rules or [])]}\n\n"
+            f"ИЗВЕСТНЫЕ МЕМЫ, ПРАВИЛА И НАПОМИНАНИЯ: {existing_context_labels}\n\n"
             f"ТЕКУЩИЕ ДОСЬЕ УЧАСТНИКОВ ПАЧКИ:\n{existing_members_payload}\n\n"
             f"НОВЫЕ СООБЩЕНИЯ ДЛЯ АНАЛИЗА ({len(batch_msgs)} шт.):\n" + "\n".join(transcript_lines)
         )
@@ -569,27 +682,69 @@ async def analyze_group_memory_batch(
             ctx.active_topics = [str(t).strip() for t in active_topics if str(t).strip()][:10]
 
         new_jokes = extracted.get("new_jokes_or_rules") or []
+        current_items = [i for i in (ctx.inside_jokes_and_rules or []) if isinstance(i, dict)]
+        existing_norm = {str(i.get("text", "")).strip().lower() for i in current_items}
+        existing_reminder_keys = {
+            (str(i.get("text", "")).strip().lower(), str(i.get("event_date") or "").strip())
+            for i in current_items
+            if i.get("kind") == "reminder"
+        }
+        items_changed = False
         if isinstance(new_jokes, list) and new_jokes:
-            current_items = list(ctx.inside_jokes_and_rules or [])
-            existing_norm = {str(i.get("text", "")).strip().lower() for i in current_items}
             for item in new_jokes:
                 if not isinstance(item, dict):
                     continue
                 txt = str(item.get("text", "")).strip()
-                if txt and txt.lower() not in existing_norm:
+                if not txt:
+                    continue
+                raw_kind = item.get("kind")
+                kind = raw_kind if raw_kind in ("meme", "rule", "norm", "reminder") else "meme"
+                if kind == "reminder":
+                    ev_date = _parse_iso_date(item.get("event_date"))
+                    if ev_date is None or ev_date < today_local:
+                        continue
+                    ev_date_str = ev_date.isoformat()
+                    if (txt.lower(), ev_date_str) in existing_reminder_keys or txt.lower() in existing_norm:
+                        continue
                     current_items.append(
                         {
                             "id": str(uuid.uuid4()),
-                            "kind": item.get("kind") if item.get("kind") in ("meme", "rule", "norm") else "meme",
+                            "kind": "reminder",
+                            "text": txt,
+                            "event_date": ev_date_str,
+                            "is_locked": False,
+                        }
+                    )
+                    existing_reminder_keys.add((txt.lower(), ev_date_str))
+                    existing_norm.add(txt.lower())
+                    items_changed = True
+                elif txt.lower() not in existing_norm:
+                    current_items.append(
+                        {
+                            "id": str(uuid.uuid4()),
+                            "kind": kind,
                             "text": txt,
                             "is_locked": False,
                         }
                     )
                     existing_norm.add(txt.lower())
-            # Сохраняем все залоченные админом элементы + до 25 авто-элементов
-            locked_items = [i for i in current_items if i.get("is_locked")]
-            unlocked_items = [i for i in current_items if not i.get("is_locked")][-25:]
-            ctx.inside_jokes_and_rules = locked_items + unlocked_items
+                    items_changed = True
+
+        # Сохраняем все залоченные админом элементы + до 25 авто-мемов/правил + до 20 актуальных авто-напоминаний
+        cutoff_date = today_local - timedelta(days=3)
+        locked_items = [i for i in current_items if i.get("is_locked")]
+        unlocked_other = [i for i in current_items if not i.get("is_locked") and i.get("kind") != "reminder"][-25:]
+        unlocked_reminders = []
+        for i in current_items:
+            if i.get("is_locked") or i.get("kind") != "reminder":
+                continue
+            ev_d = _parse_iso_date(i.get("event_date"))
+            if ev_d is not None and ev_d >= cutoff_date:
+                unlocked_reminders.append(i)
+        unlocked_reminders = unlocked_reminders[-20:]
+        merged_items = locked_items + unlocked_other + unlocked_reminders
+        if items_changed or len(merged_items) != len(current_items):
+            ctx.inside_jokes_and_rules = merged_items
 
         # 2. Обновление карточек участников и фактов с защитой Admin Lock / Pin
         for m_upd in extracted.get("member_updates") or []:

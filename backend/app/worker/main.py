@@ -12,6 +12,7 @@ from app.models import Group
 from app.redis_client import parse_arq_redis_settings
 from app.services.external_context_service import ensure_external_context_fresh
 from app.services.memory_service import analyze_group_memory_batch
+from app.services.poll_service import maintenance_sync_polls
 from app.services.proactive_service import check_all_groups_for_proactive_initiative
 
 logging.basicConfig(
@@ -137,6 +138,12 @@ async def periodic_maintenance_cron(ctx: dict[str, Any]) -> None:
             await ensure_external_context_fresh(session)
         except Exception as exc:
             logger.warning("Periodic external context refresh failed: %s", exc)
+
+        # 4. Закрываем истекшие опросы и архивируем итоги завершённых опросов в pgvector
+        try:
+            await maintenance_sync_polls(session)
+        except Exception as exc:
+            logger.warning("Periodic poll maintenance failed: %s", exc)
 
 
 class WorkerSettings:

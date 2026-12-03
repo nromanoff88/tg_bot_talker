@@ -5,7 +5,7 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.config import get_settings
-from app.models import Base, PersonaTemplate, SystemConfig
+from app.models import Base, GroupPoll, GroupPollVote, PersonaTemplate, SystemConfig
 
 logger = logging.getLogger(__name__)
 settings = get_settings()

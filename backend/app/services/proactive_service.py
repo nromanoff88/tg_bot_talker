@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models import DecisionLog, Group, GroupMember, GroupSettings, Message
+from app.models import DecisionLog, Group, GroupContext, GroupMember, GroupSettings, Message
 from app.redis_client import publish_bot_command, publish_group_event
 from app.services.decision_service import (
     build_ephemeral_messages,
@@ -18,12 +18,14 @@ from app.services.decision_service import (
 from app.services.external_context_service import get_external_context_blocks
 from app.services.llm_service import LLMUsage, complete_text
 from app.services.memory_service import (
+    build_group_reminders_prompt_data,
     build_persona_generation_context,
     ensure_group_initialized,
     format_current_datetime_context,
     format_message_local_ts,
     resolve_effective_persona,
 )
+from app.services.poll_service import get_group_polls_prompt_data
 from app.services.prompt_service import render_prompt
 
 logger = logging.getLogger(__name__)
@@ -73,6 +75,10 @@ async def _generate_proactive_draft(
     )
 
     weather_block, news_block = await get_external_context_blocks(session)
+    group_ctx = group.__dict__.get("context") or await session.get(GroupContext, group.id)
+    _, reminders_block = build_group_reminders_prompt_data(group_ctx, g_settings.timezone, now_utc)
+    _, polls_block = await get_group_polls_prompt_data(session, group.id, g_settings.timezone, limit=5)
+
     prompt_key = "proactive_new_topic_prompt" if start_new_topic else "proactive_revive_prompt"
     user_prompt = await render_prompt(
         session,
@@ -86,6 +92,8 @@ async def _generate_proactive_draft(
             "member_hooks": "\n".join(member_hooks) or "Пока мало фактов об участниках.",
             "weather_block": weather_block,
             "news_block": news_block,
+            "reminders_block": reminders_block,
+            "polls_block": polls_block,
         },
     )
 

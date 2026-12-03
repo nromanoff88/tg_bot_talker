@@ -111,6 +111,9 @@ class Group(Base):
     members: Mapped[list["GroupMember"]] = relationship(
         "GroupMember", back_populates="group", cascade="all, delete-orphan"
     )
+    polls: Mapped[list["GroupPoll"]] = relationship(
+        "GroupPoll", back_populates="group", cascade="all, delete-orphan"
+    )
 
 
 class GroupSettings(Base):
@@ -323,4 +326,80 @@ class DecisionLog(Base):
     cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class GroupPoll(Base):
+    """Опрос или викторина в группе с актуальными результатами голосования."""
+
+    __tablename__ = "group_polls"
+    __table_args__ = (
+        Index("ix_group_polls_group_created", "group_id", "created_at"),
+        Index("ix_group_polls_tg_poll_id", "telegram_poll_id", unique=True),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    group_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("groups.id", ondelete="CASCADE"), nullable=False
+    )
+    telegram_poll_id: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    telegram_message_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+
+    created_by_bot: Mapped[bool] = mapped_column(Boolean, default=False)
+    creator_member_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("group_members.id", ondelete="SET NULL"), nullable=True
+    )
+    creator_name: Mapped[str] = mapped_column(String(255), default="")
+
+    question: Mapped[str] = mapped_column(String(512), nullable=False)
+    poll_type: Mapped[str] = mapped_column(String(16), default="regular")
+    is_anonymous: Mapped[bool] = mapped_column(Boolean, default=False)
+    allows_multiple_answers: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_closed: Mapped[bool] = mapped_column(Boolean, default=False)
+    correct_option_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    explanation: Mapped[str] = mapped_column(Text, default="")
+    open_period: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    close_date: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # [{"index": 0, "text": "...", "voter_count": 3}, ...]
+    options: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    total_voter_count: Mapped[int] = mapped_column(Integer, default=0)
+    memory_synced_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+    group: Mapped["Group"] = relationship("Group", back_populates="polls")
+    votes: Mapped[list["GroupPollVote"]] = relationship(
+        "GroupPollVote", back_populates="poll", cascade="all, delete-orphan"
+    )
+
+
+class GroupPollVote(Base):
+    """Голос конкретного участника в неанонимном опросе."""
+
+    __tablename__ = "group_poll_votes"
+    __table_args__ = (
+        UniqueConstraint("poll_id", "telegram_user_id", name="uq_group_poll_vote_user"),
+        Index("ix_group_poll_votes_poll_id", "poll_id"),
+        Index("ix_group_poll_votes_group_id", "group_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    poll_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("group_polls.id", ondelete="CASCADE"), nullable=False
+    )
+    group_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("groups.id", ondelete="CASCADE"), nullable=False
+    )
+    telegram_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    member_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("group_members.id", ondelete="SET NULL"), nullable=True
+    )
+    voter_name: Mapped[str] = mapped_column(String(255), default="")
+    voter_username: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    option_ids: Mapped[list[int]] = mapped_column(JSONB, default=list)
+
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+    poll: Mapped["GroupPoll"] = relationship("GroupPoll", back_populates="votes")
 

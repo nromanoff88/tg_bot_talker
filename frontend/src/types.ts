@@ -97,8 +97,9 @@ export interface GroupSettings {
 
 export interface GroupRuleOrJokeItem {
   id: string;
-  kind: 'meme' | 'rule' | 'norm';
+  kind: 'meme' | 'rule' | 'norm' | 'reminder';
   text: string;
+  event_date?: string | null;
   is_locked: boolean;
 }
 
@@ -240,6 +241,37 @@ export interface GeneratePollRequest {
   type: 'regular' | 'quiz';
   is_anonymous: boolean;
   allows_multiple_answers: boolean;
+}
+
+export interface GroupPollOption {
+  index: number;
+  text: string;
+  voter_count: number;
+  voters: string[];
+}
+
+export interface GroupPoll {
+  id: string;
+  group_id: number;
+  telegram_poll_id: string;
+  telegram_message_id: number | null;
+  question: string;
+  poll_type: 'regular' | 'quiz';
+  is_anonymous: boolean;
+  allows_multiple_answers: boolean;
+  correct_option_id: number | null;
+  explanation: string | null;
+  is_closed: boolean;
+  total_voter_count: number;
+  open_period: number | null;
+  close_date: string | null;
+  is_from_bot: boolean;
+  creator_name: string | null;
+  options: GroupPollOption[];
+  memory_synced_at: string | null;
+  created_at: string;
+  updated_at: string;
+  closed_at: string | null;
 }
 
 export interface PromptVariableDoc {

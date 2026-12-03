@@ -182,9 +182,10 @@ class GroupSettingsSchema(BaseModel):
 
 class GroupRuleOrJokeItem(BaseModel):
     id: str
-    kind: Literal["meme", "rule", "norm"] = "meme"
+    kind: Literal["meme", "rule", "norm", "reminder"] = "meme"
     text: str
     is_locked: bool = False
+    event_date: Optional[str] = None
 
 
 class GroupContextSchema(BaseModel):
@@ -436,6 +437,51 @@ class SandboxChatResponse(BaseModel):
     retrieved_context_meta: dict[str, Any] = Field(default_factory=dict)
 
 
+# ==========================================
+# Group Polls & Votes
+# ==========================================
+class GroupPollOptionOut(BaseModel):
+    index: int
+    text: str
+    voter_count: int = 0
+    voters: list[str] = Field(default_factory=list)
+
+
+class GroupPollOut(BaseModel):
+    id: uuid.UUID
+    group_id: int
+    telegram_poll_id: str
+    telegram_message_id: Optional[int] = None
+    created_by_bot: bool
+    creator_name: str
+    question: str
+    poll_type: str
+    is_anonymous: bool
+    allows_multiple_answers: bool
+    is_closed: bool
+    correct_option_id: Optional[int] = None
+    explanation: str = ""
+    open_period: Optional[int] = None
+    close_date: Optional[datetime] = None
+    total_voter_count: int = 0
+    options: list[GroupPollOptionOut] = Field(default_factory=list)
+    memory_synced_at: Optional[datetime] = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class GroupPollManualOptionUpdate(BaseModel):
+    index: int
+    voter_count: int = Field(ge=0, le=100000)
+    voters: Optional[list[str]] = None
+
+
+class GroupPollManualUpdate(BaseModel):
+    is_closed: Optional[bool] = None
+    options: Optional[list[GroupPollManualOptionUpdate]] = None
+    total_voter_count: Optional[int] = Field(default=None, ge=0, le=100000)
+
+
 class SandboxProactiveRequest(BaseModel):
     mode: Literal["auto", "revive", "new_topic"] = "auto"
     silence_hours_override: Optional[float] = Field(default=None, ge=0.0, le=720.0)
@@ -454,4 +500,49 @@ class SandboxProactiveResponse(BaseModel):
     completion_tokens: int = 0
     cost_usd: float = 0.0
     retrieved_context_meta: dict[str, Any] = Field(default_factory=dict)
+
+
+# ==========================================
+# Group Polls & Votes
+# ==========================================
+class GroupPollOptionOut(BaseModel):
+    index: int
+    text: str
+    voter_count: int = 0
+    voters: list[str] = Field(default_factory=list)
+
+
+class GroupPollOut(BaseModel):
+    id: uuid.UUID
+    group_id: int
+    telegram_poll_id: str
+    telegram_message_id: Optional[int] = None
+    created_by_bot: bool
+    creator_name: str
+    question: str
+    poll_type: str
+    is_anonymous: bool
+    allows_multiple_answers: bool
+    is_closed: bool
+    correct_option_id: Optional[int] = None
+    explanation: str = ""
+    open_period: Optional[int] = None
+    close_date: Optional[datetime] = None
+    total_voter_count: int = 0
+    options: list[GroupPollOptionOut] = Field(default_factory=list)
+    memory_synced_at: Optional[datetime] = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class GroupPollManualOptionUpdate(BaseModel):
+    index: int
+    voter_count: int = Field(ge=0, le=100000)
+    voters: Optional[list[str]] = None
+
+
+class GroupPollManualUpdate(BaseModel):
+    is_closed: Optional[bool] = None
+    options: Optional[list[GroupPollManualOptionUpdate]] = None
+    total_voter_count: Optional[int] = Field(default=None, ge=0, le=100000)
 

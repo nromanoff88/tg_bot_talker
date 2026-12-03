@@ -2,7 +2,14 @@ import logging
 from datetime import datetime, timezone
 
 from aiogram import F, Router
-from aiogram.types import ChatMemberUpdated, Message as TgMessage, MessageReactionUpdated, ReactionTypeEmoji
+from aiogram.types import (
+    ChatMemberUpdated,
+    Message as TgMessage,
+    MessageReactionUpdated,
+    Poll as TgPoll,
+    PollAnswer as TgPollAnswer,
+    ReactionTypeEmoji,
+)
 from sqlalchemy import func, select
 
 from app.bot.debouncer import schedule_group_debounce
@@ -11,6 +18,12 @@ from app.models import GroupMember, Message, SystemConfig
 from app.redis_client import get_arq_pool, publish_group_event
 from app.services.import_service import SYNTHETIC_TG_ID_BASE
 from app.services.memory_service import ensure_group_initialized
+from app.services.poll_service import (
+    _sse_poll_payload,
+    apply_telegram_poll_answer,
+    apply_telegram_poll_update,
+    upsert_poll_from_telegram,
+)
 
 logger = logging.getLogger(__name__)
 router = Router(name="group_observer")
@@ -137,6 +150,19 @@ async def handle_group_message(message: TgMessage) -> None:
         )
         session.add(db_msg)
 
+        saved_poll = None
+        if message.poll is not None:
+            saved_poll = await upsert_poll_from_telegram(
+                session=session,
+                group_id=group_id,
+                tg_poll=message.poll,
+                telegram_message_id=message.message_id,
+                created_by_bot=False,
+                creator_member_id=member.id,
+                creator_name=full_name[:255],
+                commit=False,
+            )
+
         # Сбрасываем счётчик безответных инициатив, так как живой участник написал в чат
         group.unanswered_initiatives = 0
         group.last_message_at = datetime.now(timezone.utc)
@@ -177,6 +203,8 @@ async def handle_group_message(message: TgMessage) -> None:
                 "created_at": db_msg.created_at.isoformat(),
             },
         )
+        if saved_poll is not None:
+            await publish_group_event(group_id, "poll_updated", _sse_poll_payload(saved_poll))
 
     if should_enqueue_memory:
         try:
@@ -234,4 +262,18 @@ async def handle_message_reaction(event: MessageReactionUpdated) -> None:
 
         db_msg.reactions = counts
         await session.commit()
+
+
+@router.poll()
+async def handle_poll_update(poll: TgPoll) -> None:
+    """Обрабатывает изменения счётчиков и закрытие опросов, отслеживаемых ботом."""
+    async with AsyncSessionLocal() as session:
+        await apply_telegram_poll_update(session, poll)
+
+
+@router.poll_answer()
+async def handle_poll_answer(poll_answer: TgPollAnswer) -> None:
+    """Обрабатывает индивидуальные голоса участников в неанонимных опросах бота."""
+    async with AsyncSessionLocal() as session:
+        await apply_telegram_poll_answer(session, poll_answer)
 

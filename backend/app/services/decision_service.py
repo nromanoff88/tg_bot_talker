@@ -10,16 +10,18 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models import DecisionLog, Group, GroupMember, GroupSettings, Message, SystemConfig
+from app.models import DecisionLog, Group, GroupContext, GroupMember, GroupSettings, Message, SystemConfig
 from app.redis_client import publish_group_event
 from app.services.llm_service import LLMUsage, complete_json, complete_text
 from app.services.memory_service import (
+    build_group_reminders_prompt_data,
     build_persona_generation_context,
     ensure_group_initialized,
     format_current_datetime_context,
     format_message_local_ts,
     resolve_effective_persona,
 )
+from app.services.poll_service import get_group_polls_prompt_data
 from app.services.prompt_service import render_prompt
 
 logger = logging.getLogger(__name__)
@@ -280,6 +282,10 @@ async def _run_router_and_plan(
         ts = format_message_local_ts(m.created_at, g_settings.timezone)
         chat_lines.append(f"#{m.telegram_message_id}{new_tag} [{ts}] {who}{r_tag}: {m.text_content}")
 
+    group_ctx = group.__dict__.get("context") or await session.get(GroupContext, group.id)
+    _, reminders_block = build_group_reminders_prompt_data(group_ctx, g_settings.timezone)
+    _, polls_block = await get_group_polls_prompt_data(session, group.id, g_settings.timezone, limit=5)
+
     router_sys_prompt = await render_prompt(
         session,
         "router_system_prompt",
@@ -297,6 +303,8 @@ async def _run_router_and_plan(
             "reactions_enabled": g_settings.reactions_enabled,
             "allowed_emojis": g_settings.allowed_emojis,
             "brief_authors": "\n".join(brief_authors) or "нет данных",
+            "reminders_block": reminders_block,
+            "polls_block": polls_block,
             "chat_messages": "\n".join(chat_lines),
         },
     )
