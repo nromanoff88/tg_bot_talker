@@ -65,7 +65,7 @@ export function LiveChatThoughtsTab({ group, onRefreshGroup }: Props) {
   const [pollError, setPollError] = useState('');
 
   const loadData = async () => {
-    const [m, d] = await Promise.all([api.listMessages(group.id, 80), api.listDecisions(group.id, 50)]);
+    const [m, d] = await Promise.all([api.listMessages(group.id, 15), api.listDecisions(group.id, 15)]);
     setMessages(m);
     setDecisions(d);
   };
@@ -81,10 +81,10 @@ export function LiveChatThoughtsTab({ group, onRefreshGroup }: Props) {
         if (parsed.type === 'new_message') {
           setMessages((prev) => {
             if (prev.some((x) => x.telegram_message_id === parsed.data.telegram_message_id)) return prev;
-            return [...prev.slice(-120), parsed.data];
+            return [...prev.slice(-14), parsed.data];
           });
         } else if (parsed.type === 'decision_logged' || parsed.type === 'memory_updated') {
-          api.listDecisions(group.id, 50).then(setDecisions).catch(() => {});
+          api.listDecisions(group.id, 15).then(setDecisions).catch(() => {});
           onRefreshGroup();
         }
       } catch {
